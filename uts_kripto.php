@@ -7,17 +7,12 @@
  */
 
 // ============================================================
-// 0. EMBED openssl.cnf ke file sementara (tidak perlu file terpisah)
+// 0. EMBED openssl.cnf ke file sementara
 // ============================================================
 function get_openssl_config() {
-    // Coba cari file lokal dulu (jika ada di direktori yang sama)
     $localConfig = __DIR__ . '/openssl.cnf';
-    if (file_exists($localConfig)) {
-        return $localConfig;
-    }
+    if (file_exists($localConfig)) return $localConfig;
 
-    // Embed minimal openssl.cnf langsung ke temp dir
-    // Solusi agar bisa berjalan di shared hosting tanpa file openssl.cnf
     $tempConfig = sys_get_temp_dir() . '/uts_openssl_' . md5(__FILE__) . '.cnf';
     if (!file_exists($tempConfig)) {
         $cnfContent = <<<CNF
@@ -42,7 +37,6 @@ CNF;
         file_put_contents($tempConfig, $cnfContent);
     }
 
-    // Fallback path untuk Laragon / XAMPP Windows (jika di lokal)
     $windowsPaths = [
         'C:/laragon/bin/php/php-8.1.10-Win32-vs16-x64/extras/ssl/openssl.cnf',
         'C:/laragon/bin/php/php-8.1.12-Win32-vs16-x64/extras/ssl/openssl.cnf',
@@ -51,7 +45,6 @@ CNF;
     foreach ($windowsPaths as $path) {
         if (file_exists($path)) return $path;
     }
-
     return $tempConfig;
 }
 
@@ -59,40 +52,23 @@ CNF;
 // 1. FUNGSI-FUNGSI KRIPTOGRAFI
 // ============================================================
 
-// --- A. Caesar Cipher ---
-// Prinsip: geser setiap huruf sebanyak $key posisi dalam alfabet (mod 26)
-// Dekripsi = geser ke arah sebaliknya (negatif)
 function caesar_cipher(string $text, int $key, bool $is_encrypt): string {
     $result = "";
-    // Normalisasi kunci: pastikan selalu positif dalam rentang 0-25
     $shift = $key % 26;
-    if (!$is_encrypt) {
-        $shift = -$shift;
-    }
+    if (!$is_encrypt) $shift = -$shift;
     if ($shift < 0) $shift += 26;
-
     for ($i = 0; $i < strlen($text); $i++) {
         $char = $text[$i];
-        if (ctype_upper($char)) {
-            // Huruf kapital: geser dalam rentang ASCII A (65) - Z (90)
-            $result .= chr((ord($char) - ord('A') + $shift) % 26 + ord('A'));
-        } elseif (ctype_lower($char)) {
-            // Huruf kecil: geser dalam rentang ASCII a (97) - z (122)
-            $result .= chr((ord($char) - ord('a') + $shift) % 26 + ord('a'));
-        } else {
-            // Karakter lain (angka, spasi, simbol) tetap dipertahankan
-            $result .= $char;
-        }
+        if (ctype_upper($char))       $result .= chr((ord($char) - ord('A') + $shift) % 26 + ord('A'));
+        elseif (ctype_lower($char))   $result .= chr((ord($char) - ord('a') + $shift) % 26 + ord('a'));
+        else                          $result .= $char;
     }
     return $result;
 }
 
-// --- B. XOR Cipher ---
-// Prinsip: setiap byte pesan di-XOR dengan byte kunci (berulang jika kunci lebih pendek)
-// Sifat involusi: A XOR B = C, maka C XOR B = A (kunci enkripsi = kunci dekripsi)
 function xor_cipher(string $text, string $key): string {
-    $output  = '';
-    $keyLen  = strlen($key);
+    $output = '';
+    $keyLen = strlen($key);
     if ($keyLen === 0) return $text;
     for ($i = 0; $i < strlen($text); $i++) {
         $output .= $text[$i] ^ $key[$i % $keyLen];
@@ -100,972 +76,1086 @@ function xor_cipher(string $text, string $key): string {
     return $output;
 }
 
-// --- C. SHA-256 Hashing ---
-// Fungsi hash satu arah (one-way), tidak bisa didekripsi
-// Efek Avalanche: ubah 1 karakter => hash berubah total
 function sha256_hash(string $text, string $salt = '', bool $use_hmac = false): string {
-    if ($use_hmac && $salt !== '') {
-        // HMAC-SHA256: lebih aman, kunci rahasia dipadukan secara kriptografis
-        return hash_hmac('sha256', $text, $salt);
-    }
-    if ($salt !== '') {
-        // Salted hash biasa: salt digabung sebelum di-hash
-        return hash('sha256', $text . $salt);
-    }
-    // Hash biasa tanpa salt
+    if ($use_hmac && $salt !== '') return hash_hmac('sha256', $text, $salt);
+    if ($salt !== '') return hash('sha256', $text . $salt);
     return hash('sha256', $text);
 }
 
-// --- D. RSA: Generate Keypair ---
-// RSA = asimetris: Public Key untuk enkripsi, Private Key untuk dekripsi
 function generate_rsa_keys(int $key_bits = 2048): array {
     $configPath = get_openssl_config();
     $config = [
-        "digest_alg"        => "sha256",
-        "private_key_bits"  => $key_bits,
-        "private_key_type"  => OPENSSL_KEYTYPE_RSA,
-        "config"            => $configPath,
+        "digest_alg"       => "sha256",
+        "private_key_bits" => $key_bits,
+        "private_key_type" => OPENSSL_KEYTYPE_RSA,
+        "config"           => $configPath,
     ];
-
     $res = openssl_pkey_new($config);
     if (!$res) {
         $err = '';
         while ($msg = openssl_error_string()) $err .= $msg . ' ';
-        return ['error' => 'Gagal generate RSA Keypair: ' . ($err ?: 'OpenSSL tidak tersedia di server ini.')];
+        return ['error' => 'Gagal generate RSA Keypair: ' . ($err ?: 'OpenSSL tidak tersedia.')];
     }
-
     openssl_pkey_export($res, $private_key, null, $config);
     $key_details = openssl_pkey_get_details($res);
-    $public_key  = $key_details['key'];
-
-    return ['public' => $public_key, 'private' => $private_key];
+    return ['public' => $key_details['key'], 'private' => $private_key];
 }
 
-// --- D. RSA: Enkripsi (pakai Public Key) ---
 function rsa_encrypt(string $text, string $public_key_pem): array {
     $pubkey = openssl_pkey_get_public($public_key_pem);
-    if (!$pubkey) {
-        return ['error' => 'Public Key tidak valid! Pastikan format PEM benar (mulai dari -----BEGIN PUBLIC KEY-----)'];
-    }
+    if (!$pubkey) return ['error' => 'Public Key tidak valid! Pastikan format PEM benar.'];
     $encrypted = '';
-    if (!openssl_public_encrypt($text, $encrypted, $pubkey)) {
-        return ['error' => 'Gagal enkripsi RSA. Pesan mungkin terlalu panjang untuk ukuran kunci ini. ' . openssl_error_string()];
-    }
-    // Output dalam format Base64 agar mudah dibaca & disalin
+    if (!openssl_public_encrypt($text, $encrypted, $pubkey))
+        return ['error' => 'Gagal enkripsi RSA. Pesan mungkin terlalu panjang. ' . openssl_error_string()];
     return ['success' => base64_encode($encrypted)];
 }
 
-// --- D. RSA: Dekripsi (pakai Private Key) ---
 function rsa_decrypt(string $ciphertext_b64, string $private_key_pem): array {
     $privkey = openssl_pkey_get_private($private_key_pem);
-    if (!$privkey) {
-        return ['error' => 'Private Key tidak valid! Pastikan format PEM benar (mulai dari -----BEGIN RSA PRIVATE KEY-----)'];
-    }
+    if (!$privkey) return ['error' => 'Private Key tidak valid! Pastikan format PEM benar.'];
     $ciphertext = base64_decode($ciphertext_b64, true);
-    if ($ciphertext === false || strlen($ciphertext) === 0) {
+    if ($ciphertext === false || strlen($ciphertext) === 0)
         return ['error' => 'Format Ciphertext bukan Base64 yang valid!'];
-    }
     $decrypted = '';
-    if (!openssl_private_decrypt($ciphertext, $decrypted, $privkey)) {
-        return ['error' => 'Gagal dekripsi RSA. Pastikan Private Key cocok dengan Public Key yang digunakan saat enkripsi.'];
-    }
+    if (!openssl_private_decrypt($ciphertext, $decrypted, $privkey))
+        return ['error' => 'Gagal dekripsi RSA. Pastikan Private Key cocok dengan Public Key.'];
     return ['success' => $decrypted];
 }
 
-// --- E. Digital Signature: Sign Dokumen (pakai Private Key) ---
-// Tanda tangan = hash dokumen yang dienkripsi dengan Private Key
 function sign_document(string $data, string $private_key_pem): array {
     $privkey = openssl_pkey_get_private($private_key_pem);
-    if (!$privkey) {
-        return ['error' => 'Private Key tidak valid!'];
-    }
+    if (!$privkey) return ['error' => 'Private Key tidak valid!'];
     $signature = '';
-    if (!openssl_sign($data, $signature, $privkey, OPENSSL_ALGO_SHA256)) {
+    if (!openssl_sign($data, $signature, $privkey, OPENSSL_ALGO_SHA256))
         return ['error' => 'Gagal menandatangani dokumen: ' . openssl_error_string()];
-    }
     return ['success' => base64_encode($signature)];
 }
 
-// --- E. Digital Signature: Verifikasi (pakai Public Key) ---
-// Verifikasi = bandingkan hash dokumen dengan signature yang di-dekripsi Public Key
 function verify_document(string $data, string $signature_b64, string $public_key_pem): array {
     $pubkey = openssl_pkey_get_public($public_key_pem);
-    if (!$pubkey) {
-        return ['error' => 'Public Key tidak valid!'];
-    }
+    if (!$pubkey) return ['error' => 'Public Key tidak valid!'];
     $signature = base64_decode($signature_b64, true);
-    if ($signature === false || strlen($signature) === 0) {
+    if ($signature === false || strlen($signature) === 0)
         return ['error' => 'Format Signature bukan Base64 yang valid!'];
-    }
     $status = openssl_verify($data, $signature, $pubkey, OPENSSL_ALGO_SHA256);
-    if ($status === 1) {
-        return ['success' => '✅ DOKUMEN SAH! Tanda tangan valid — isi dokumen tidak dimodifikasi (Anti-Tampering terbukti).'];
-    } elseif ($status === 0) {
-        return ['warning' => '❌ TANDA TANGAN TIDAK VALID! Dokumen telah dimodifikasi (Tampered) atau Public Key salah.'];
-    }
+    if ($status === 1)  return ['success' => '✅ DOKUMEN SAH! Tanda tangan valid — isi dokumen tidak dimodifikasi.'];
+    if ($status === 0)  return ['warning' => '❌ TANDA TANGAN TIDAK VALID! Dokumen telah dimodifikasi atau Public Key salah.'];
     return ['error' => 'Terjadi kesalahan verifikasi: ' . openssl_error_string()];
 }
 
 // ============================================================
-// 2. ROUTING — switch-case berdasarkan ?tool= di URL
+// 2. ROUTING
 // ============================================================
 $tool = $_GET['tool'] ?? 'caesar';
 $allowed_tools = ['caesar', 'xor', 'sha256', 'rsa', 'signature'];
-if (!in_array($tool, $allowed_tools, true)) {
-    $tool = 'caesar';
-}
+if (!in_array($tool, $allowed_tools, true)) $tool = 'caesar';
 
-// Inisialisasi variabel output & input
-$output      = null;
-$error       = null;
-$warning     = null;
-$success_msg = null;
-$message     = '';
-$key         = '';
-$action      = 'encrypt';
-$salt        = '';
-$use_hmac    = false;
-$key_bits    = '2048';
-$public_key  = '';
-$private_key = '';
-$signature   = '';
-$rsa_action  = 'encrypt';
-$sig_action  = 'sign';
+$output = $error = $warning = $success_msg = null;
+$message = $key = $salt = $public_key = $private_key = $signature_val = '';
+$action = 'encrypt';
+$use_hmac = false;
+$key_bits = '2048';
+$rsa_action = 'generate';
+$sig_action = 'sign';
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-
     switch ($tool) {
-
-        // ---- CAESAR ----
         case 'caesar':
             $message = trim($_POST['message'] ?? '');
             $key     = $_POST['key'] ?? '3';
             $action  = $_POST['action'] ?? 'encrypt';
-            if ($message === '') {
-                $error = 'Pesan tidak boleh kosong.';
-            } elseif (!is_numeric($key) || (int)$key < 1 || (int)$key > 25) {
-                $error = 'Kunci harus berupa angka antara 1 sampai 25.';
-            } else {
-                $output = caesar_cipher($message, (int)$key, $action === 'encrypt');
-            }
+            if ($message === '') $error = 'Pesan tidak boleh kosong.';
+            elseif (!is_numeric($key) || (int)$key < 1 || (int)$key > 25) $error = 'Kunci harus angka antara 1–25.';
+            else $output = caesar_cipher($message, (int)$key, $action === 'encrypt');
             break;
 
-        // ---- XOR ----
         case 'xor':
             $message = trim($_POST['message'] ?? '');
             $key     = $_POST['key'] ?? '';
             $action  = $_POST['action'] ?? 'encrypt';
-            if ($message === '' || $key === '') {
-                $error = 'Pesan dan Kunci wajib diisi.';
+            if ($message === '' || $key === '') { $error = 'Pesan dan Kunci wajib diisi.'; break; }
+            if ($action === 'encrypt') {
+                $output = bin2hex(xor_cipher($message, $key));
             } else {
-                if ($action === 'encrypt') {
-                    // Enkripsi: plaintext -> XOR -> tampilkan dalam HEX
-                    $output = bin2hex(xor_cipher($message, $key));
-                } else {
-                    // Dekripsi: validasi bahwa input adalah HEX valid
-                    // Hapus spasi & newline yang mungkin tersisip saat copy-paste
-                    $clean_hex = preg_replace('/\s+/', '', $message);
-                    if (!ctype_xdigit($clean_hex) || strlen($clean_hex) % 2 !== 0) {
-                        $error = 'Input untuk dekripsi harus berupa teks Hexadecimal yang valid (contoh: 4b756e6369).';
-                    } else {
-                        $output = xor_cipher(hex2bin($clean_hex), $key);
-                    }
-                }
+                $clean_hex = preg_replace('/\s+/', '', $message);
+                if (!ctype_xdigit($clean_hex) || strlen($clean_hex) % 2 !== 0)
+                    $error = 'Input dekripsi harus Hexadecimal valid.';
+                else
+                    $output = xor_cipher(hex2bin($clean_hex), $key);
             }
             break;
 
-        // ---- SHA-256 ----
         case 'sha256':
             $message  = trim($_POST['message'] ?? '');
             $salt     = $_POST['salt'] ?? '';
             $use_hmac = isset($_POST['use_hmac']);
-            if ($message === '') {
-                $error = 'Data yang akan di-hash tidak boleh kosong.';
-            } else {
-                $output = sha256_hash($message, $salt, $use_hmac);
-            }
+            if ($message === '') $error = 'Data tidak boleh kosong.';
+            else $output = sha256_hash($message, $salt, $use_hmac);
             break;
 
-        // ---- RSA ----
         case 'rsa':
             $rsa_action  = $_POST['rsa_action'] ?? 'generate';
             $key_bits    = $_POST['key_bits'] ?? '2048';
             $public_key  = trim($_POST['public_key'] ?? '');
             $private_key = trim($_POST['private_key'] ?? '');
             $message     = trim($_POST['message'] ?? '');
-
             if ($rsa_action === 'generate') {
                 $res = generate_rsa_keys((int)$key_bits);
-                if (isset($res['error'])) {
-                    $error = $res['error'];
-                } else {
-                    $public_key  = $res['public'];
-                    $private_key = $res['private'];
-                    $success_msg = "✅ Keypair RSA {$key_bits}-bit berhasil di-generate! Salin dan simpan kedua kunci ini.";
-                }
+                if (isset($res['error'])) $error = $res['error'];
+                else { $public_key = $res['public']; $private_key = $res['private']; $success_msg = "✅ Keypair RSA {$key_bits}-bit berhasil di-generate!"; }
             } elseif ($rsa_action === 'encrypt') {
-                if ($message === '' || $public_key === '') {
-                    $error = 'Pesan dan Public Key wajib diisi.';
-                } else {
-                    $res = rsa_encrypt($message, $public_key);
-                    isset($res['error']) ? $error = $res['error'] : $output = $res['success'];
-                }
+                if ($message === '' || $public_key === '') { $error = 'Pesan dan Public Key wajib diisi.'; break; }
+                $res = rsa_encrypt($message, $public_key);
+                isset($res['error']) ? $error = $res['error'] : $output = $res['success'];
             } elseif ($rsa_action === 'decrypt') {
-                if ($message === '' || $private_key === '') {
-                    $error = 'Ciphertext (Base64) dan Private Key wajib diisi.';
-                } else {
-                    $res = rsa_decrypt($message, $private_key);
-                    isset($res['error']) ? $error = $res['error'] : $output = $res['success'];
-                }
+                if ($message === '' || $private_key === '') { $error = 'Ciphertext dan Private Key wajib diisi.'; break; }
+                $res = rsa_decrypt($message, $private_key);
+                isset($res['error']) ? $error = $res['error'] : $output = $res['success'];
             }
             break;
 
-        // ---- DIGITAL SIGNATURE ----
         case 'signature':
             $sig_action  = $_POST['sig_action'] ?? 'sign';
             $message     = trim($_POST['message'] ?? '');
-            $signature   = trim($_POST['signature'] ?? '');
+            $signature_val = trim($_POST['signature'] ?? '');
             $public_key  = trim($_POST['public_key'] ?? '');
             $private_key = trim($_POST['private_key'] ?? '');
-
             if ($sig_action === 'generate') {
                 $res = generate_rsa_keys(2048);
-                if (isset($res['error'])) {
-                    $error = $res['error'];
-                } else {
-                    $public_key  = $res['public'];
-                    $private_key = $res['private'];
-                    $success_msg = '✅ Keypair RSA berhasil di-generate untuk Digital Signature!';
-                }
+                if (isset($res['error'])) $error = $res['error'];
+                else { $public_key = $res['public']; $private_key = $res['private']; $success_msg = '✅ Keypair RSA berhasil di-generate untuk Digital Signature!'; }
             } elseif ($sig_action === 'sign') {
-                if ($message === '' || $private_key === '') {
-                    $error = 'Isi Dokumen dan Private Key wajib diisi.';
-                } else {
-                    $res = sign_document($message, $private_key);
-                    isset($res['error']) ? $error = $res['error'] : $output = $res['success'];
-                }
+                if ($message === '' || $private_key === '') { $error = 'Isi Dokumen dan Private Key wajib diisi.'; break; }
+                $res = sign_document($message, $private_key);
+                isset($res['error']) ? $error = $res['error'] : $output = $res['success'];
             } elseif ($sig_action === 'verify') {
-                if ($message === '' || $signature === '' || $public_key === '') {
-                    $error = 'Semua field (Dokumen, Signature, dan Public Key) wajib diisi.';
-                } else {
-                    $res = verify_document($message, $signature, $public_key);
-                    if (isset($res['error']))        $error       = $res['error'];
-                    elseif (isset($res['warning']))  $warning     = $res['warning'];
-                    else                             $success_msg = $res['success'];
-                }
+                if ($message === '' || $signature_val === '' || $public_key === '') { $error = 'Semua field wajib diisi.'; break; }
+                $res = verify_document($message, $signature_val, $public_key);
+                if (isset($res['error'])) $error = $res['error'];
+                elseif (isset($res['warning'])) $warning = $res['warning'];
+                else $success_msg = $res['success'];
             }
             break;
     }
+}
+
+// Helper: keybox readonly textarea + copy button
+function keybox(string $id, string $lbl, string $val): string {
+    $escaped = htmlspecialchars($val);
+    return "
+    <div class='ct-fg'>
+      <label class='ct-label'>{$lbl}</label>
+      <div style='position:relative'>
+        <textarea class='ct-textarea ct-mono' id='{$id}' rows='5' readonly style='padding-right:3rem'>{$escaped}</textarea>
+        <button type='button' class='ct-copy-btn' onclick=\"copyEl('{$id}')\" title='Salin'>
+          <svg width='13' height='13' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><rect x='9' y='9' width='13' height='13' rx='2'/><path d='M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1'/></svg>
+        </button>
+        <div class='ct-copy-tip' id='{$id}-tip'>Tersalin!</div>
+      </div>
+    </div>";
 }
 ?>
 <!DOCTYPE html>
 <html lang="id">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>CryptoToolkit — Super App Kriptografi</title>
-    <meta name="description" content="Aplikasi Web Kriptografi Terpadu: Caesar, XOR, SHA-256, RSA, Digital Signature">
-    <meta name="author" content="Aditia Pratama">
-    <link href="https://fonts.googleapis.com/css2?family=Syne:wght@400;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
-    <style>
-        :root {
-            --bg:          #080c14;
-            --sidebar:     #0d1220;
-            --card:        rgba(13, 18, 32, 0.8);
-            --border:      rgba(255,255,255,0.07);
-            --border-hi:   rgba(99,102,241,0.4);
-            --primary:     #6366f1;
-            --primary-d:   #4f46e5;
-            --primary-glow:rgba(99,102,241,0.15);
-            --emerald:     #10b981;
-            --emerald-d:   #059669;
-            --text:        #f1f5f9;
-            --muted:       #8892a4;
-            --dark:        #3d4a5c;
-            --error:       #ef4444;
-            --warn:        #f59e0b;
-            --radius:      16px;
-            --radius-sm:   10px;
-            --ease:        cubic-bezier(.4,0,.2,1);
-        }
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>CryptoToolk — Super App Kriptografi</title>
+<meta name="description" content="Aplikasi Web Kriptografi Terpadu: Caesar, XOR, SHA-256, RSA, Digital Signature">
+<meta name="author" content="Aditia Pratama">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Syne:wght@400;600;700&display=swap" rel="stylesheet">
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
 
-        *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+:root {
+    --bg:      #0d0e0f;
+    --sidebar: #111213;
+    --card:    #111213;
+    --border:  #2a2b2d;
+    --gold:    #c9a84c;
+    --gold-h:  #dab95a;
+    --text:    #e8e4dc;
+    --muted:   #666;
+    --mono:    'IBM Plex Mono', monospace;
+    --sans:    'Syne', sans-serif;
+    --radius:  6px;
+}
 
-        body {
-            font-family: 'Syne', sans-serif;
-            background: var(--bg);
-            color: var(--text);
-            min-height: 100vh;
-            display: flex;
-            flex-direction: column;
-            background-image:
-                radial-gradient(ellipse 60% 40% at 10% 0%, rgba(99,102,241,.10) 0%, transparent 60%),
-                radial-gradient(ellipse 50% 40% at 90% 100%, rgba(16,185,129,.07) 0%, transparent 60%);
-        }
+body {
+    font-family: var(--sans);
+    background: #0d0e0f;
+    color: var(--text);
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    position: relative;
+    overflow-x: hidden;
+}
 
-        /* ========= LAYOUT ========= */
-        .wrap { display: grid; grid-template-columns: 270px 1fr; min-height: 100vh; }
+/* ===== ETHEREAL SHADOW BACKGROUND ===== */
+#ct-bg-canvas {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    z-index: 0;
+    pointer-events: none;
+}
+/* Ensure all content sits above background */
+.ct-mob-hd,
+.ct-wrap { position: relative; z-index: 1; }
 
-        /* ========= SIDEBAR ========= */
-        aside {
-            background: var(--sidebar);
-            border-right: 1px solid var(--border);
-            padding: 2rem 1.25rem;
-            display: flex; flex-direction: column; justify-content: space-between;
-            position: sticky; top: 0; height: 100vh; overflow-y: auto;
-        }
+/* ===== LAYOUT ===== */
+.ct-wrap {
+    display: flex;
+    min-height: 100vh;
+}
 
-        .brand { margin-bottom: 2rem; }
-        .brand-name {
-            font-size: 1.45rem; font-weight: 800; letter-spacing: -.5px;
-            background: linear-gradient(135deg, #a5b4fc, #6366f1 50%, #34d399);
-            -webkit-background-clip: text; -webkit-text-fill-color: transparent;
-            display: flex; align-items: center; gap: .5rem;
-        }
-        .brand-sub {
-            font-size: .72rem; color: var(--muted); margin-top: .3rem;
-            text-transform: uppercase; letter-spacing: 1.8px;
-        }
+/* ===== SIDEBAR ===== */
+.ct-sidebar {
+    width: 200px;
+    flex-shrink: 0;
+    background: rgba(17, 18, 19, 0.82);
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
+    border-right: 1px solid var(--border);
+    padding: 24px 0;
+    display: flex;
+    flex-direction: column;
+    position: sticky;
+    top: 0;
+    height: 100vh;
+    overflow-y: auto;
+}
 
-        .nav { display: flex; flex-direction: column; gap: .3rem; flex-grow: 1; }
+.ct-logo {
+    padding: 0 18px 20px;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 16px;
+}
+.ct-logo-title {
+    font-size: 15px;
+    font-weight: 700;
+    color: var(--text);
+    letter-spacing: -0.3px;
+    line-height: 1.2;
+}
+.ct-logo-title span { color: var(--gold); }
+.ct-logo-sub {
+    font-family: var(--mono);
+    font-size: 9px;
+    color: var(--muted);
+    letter-spacing: 0.08em;
+    margin-top: 3px;
+    text-transform: uppercase;
+}
 
-        .nav-item {
-            display: flex; align-items: center; gap: .8rem;
-            padding: .75rem 1rem; color: var(--muted);
-            text-decoration: none; border-radius: var(--radius-sm);
-            font-weight: 600; font-size: .9rem;
-            transition: all .25s var(--ease);
-            border: 1px solid transparent;
-        }
-        .nav-item:hover { color: var(--text); background: rgba(255,255,255,.03); }
-        .nav-item.active {
-            color: #fff;
-            background: linear-gradient(135deg, rgba(99,102,241,.18), rgba(99,102,241,.06));
-            border-color: rgba(99,102,241,.3);
-            box-shadow: 0 4px 18px rgba(99,102,241,.12);
-        }
-        .nav-item.active .ni { color: var(--primary); }
+.ct-nav {
+    display: flex;
+    flex-direction: column;
+    flex-grow: 1;
+}
+.ct-nav-item {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 9px 18px;
+    font-size: 13px;
+    color: var(--muted);
+    text-decoration: none;
+    border-left: 2px solid transparent;
+    font-weight: 400;
+    transition: all 0.15s;
+    white-space: nowrap;
+}
+.ct-nav-item:hover { color: #aaa; background: #181919; }
+.ct-nav-item.active {
+    color: var(--text);
+    background: #1a1b1c;
+    border-left-color: var(--gold);
+}
+.ct-nav-item svg { flex-shrink: 0; opacity: 0.7; }
+.ct-nav-item.active svg { opacity: 1; color: var(--gold); }
+.ct-nav-badge {
+    margin-left: auto;
+    background: rgba(201,168,76,0.13);
+    color: var(--gold);
+    font-size: 10px;
+    font-family: var(--mono);
+    padding: 1px 6px;
+    border-radius: 3px;
+    border: 1px solid rgba(201,168,76,0.25);
+}
 
-        .nav-badge {
-            margin-left: auto; font-size: .65rem; background: var(--warn);
-            color: #000; padding: .15rem .45rem; border-radius: 99px; font-weight: 700;
-        }
+.ct-sidebar-footer {
+    margin-top: auto;
+    padding: 16px 18px;
+    border-top: 1px solid var(--border);
+    font-size: 11px;
+    color: #444;
+    line-height: 1.6;
+}
+.ct-sidebar-footer strong { color: var(--muted); font-weight: 600; display: block; }
 
-        .sidebar-footer {
-            border-top: 1px solid var(--border); padding-top: 1.2rem; margin-top: 1.5rem;
-            font-size: .78rem; color: var(--muted); line-height: 1.5;
-        }
-        .sidebar-footer strong { color: var(--text); }
+/* ===== MAIN ===== */
+.ct-main {
+    flex: 1;
+    padding: 36px 40px;
+    max-width: 860px;
+}
 
-        /* ========= MAIN ========= */
-        main { padding: 2.5rem; display: flex; flex-direction: column; animation: fadeUp .4s var(--ease); }
-        @keyframes fadeUp { from { opacity:0; transform:translateY(12px); } to { opacity:1; transform:translateY(0); } }
+.ct-page-hd { margin-bottom: 28px; }
+.ct-page-title {
+    font-size: 26px;
+    font-weight: 700;
+    color: var(--text);
+    letter-spacing: -0.5px;
+    line-height: 1;
+    margin-bottom: 6px;
+}
+.ct-page-desc {
+    font-size: 12px;
+    color: var(--muted);
+    font-family: var(--mono);
+}
 
-        .page-hd { margin-bottom: 1.75rem; }
-        .page-title { font-size: 1.75rem; font-weight: 800; color: #fff; letter-spacing: -.5px; }
-        .page-desc { font-size: .88rem; color: var(--muted); margin-top: .4rem; line-height: 1.55; }
+/* ===== INFO BAR ===== */
+.ct-info {
+    background: #161718;
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--gold);
+    padding: 10px 14px;
+    border-radius: 0 var(--radius) var(--radius) 0;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: #888;
+    margin-bottom: 24px;
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    line-height: 1.55;
+}
+.ct-info svg { flex-shrink: 0; margin-top: 1px; color: var(--gold); }
+.ct-info code { color: var(--gold); }
 
-        /* ========= INFO BADGE ========= */
-        .info-bar {
-            background: rgba(99,102,241,.08); border: 1px solid rgba(99,102,241,.2);
-            border-radius: var(--radius-sm); padding: .75rem 1rem;
-            font-size: .82rem; color: #a5b4fc; margin-bottom: 1.5rem;
-            display: flex; gap: .5rem; align-items: flex-start; line-height: 1.5;
-        }
-        .info-bar svg { flex-shrink: 0; margin-top: .05rem; }
+/* ===== ALERTS ===== */
+.ct-alert {
+    padding: 10px 14px;
+    border-radius: var(--radius);
+    margin-bottom: 20px;
+    font-size: 13px;
+    font-family: var(--mono);
+    border: 1px solid transparent;
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    line-height: 1.5;
+}
+.ct-alert svg { flex-shrink: 0; margin-top: 1px; }
+.ct-alert-error   { background: rgba(239,68,68,.07);   border-color: rgba(239,68,68,.2);   color: #fca5a5; }
+.ct-alert-success { background: rgba(16,185,129,.07);  border-color: rgba(16,185,129,.2);  color: #6ee7b7; }
+.ct-alert-warning { background: rgba(245,158,11,.07);  border-color: rgba(245,158,11,.2);  color: #fde68a; }
 
-        /* ========= CARD ========= */
-        .card {
-            background: var(--card);
-            backdrop-filter: blur(20px);
-            border: 1px solid var(--border);
-            border-radius: 20px;
-            padding: 2.25rem;
-            box-shadow: 0 24px 48px rgba(0,0,0,.35);
-            margin-bottom: 1.5rem;
-        }
-        .card:hover { border-color: rgba(255,255,255,.1); }
+/* ===== FORM ===== */
+.ct-fg { margin-bottom: 16px; }
+.ct-fg-row {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 16px;
+    margin-bottom: 16px;
+}
+.ct-fg-check {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding-top: 20px;
+}
+.ct-fg-check input[type=checkbox] {
+    width: 16px; height: 16px;
+    accent-color: var(--gold);
+    cursor: pointer;
+}
 
-        /* ========= FORM ========= */
-        .fg { margin-bottom: 1.4rem; }
-        .fg-row { display: grid; grid-template-columns: 1fr 1fr; gap: 1.25rem; }
-        .fg-check { display: flex; align-items: center; gap: .6rem; padding-top: 1.7rem; }
-        .fg-check input[type=checkbox] { width: 18px; height: 18px; cursor: pointer; accent-color: var(--primary); }
+.ct-label {
+    font-family: var(--mono);
+    font-size: 10px;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--muted);
+    margin-bottom: 7px;
+    display: block;
+}
+.ct-fg-check .ct-label {
+    margin-bottom: 0;
+    text-transform: none;
+    font-size: 12px;
+    letter-spacing: 0;
+    cursor: pointer;
+    color: #aaa;
+}
 
-        label {
-            display: block; font-size: .78rem; font-weight: 700;
-            color: var(--muted); margin-bottom: .45rem;
-            text-transform: uppercase; letter-spacing: .8px;
-        }
-        .fg-check label { margin-bottom: 0; text-transform: none; font-size: .88rem; cursor: pointer; letter-spacing: 0; }
+.ct-textarea,
+.ct-input,
+.ct-select {
+    width: 100%;
+    background: #0d0e0f;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 13px;
+    padding: 10px 13px;
+    outline: none;
+    transition: border-color 0.15s;
+}
+.ct-textarea {
+    resize: vertical;
+    min-height: 110px;
+    line-height: 1.6;
+}
+.ct-textarea:focus,
+.ct-input:focus,
+.ct-select:focus {
+    border-color: rgba(201,168,76,0.35);
+}
+.ct-textarea::placeholder,
+.ct-input::placeholder { color: #333; }
+.ct-mono { font-family: var(--mono) !important; font-size: 12px !important; }
 
-        input[type=text], input[type=number], select, textarea {
-            width: 100%;
-            background: rgba(6,10,20,.7);
-            border: 1px solid var(--border);
-            border-radius: var(--radius-sm);
-            padding: .85rem 1rem;
-            color: var(--text);
-            font-size: .92rem;
-            font-family: inherit;
-            transition: border-color .2s, box-shadow .2s;
-            outline: none;
-        }
-        textarea { resize: vertical; min-height: 110px; }
-        input:focus, select:focus, textarea:focus {
-            border-color: var(--primary);
-            box-shadow: 0 0 0 3px var(--primary-glow);
-            background: rgba(6,10,20,.9);
-        }
-        .mono { font-family: 'JetBrains Mono', monospace; font-size: .82rem; }
+.ct-select {
+    cursor: pointer;
+    appearance: none;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='11' height='11' viewBox='0 0 24 24' fill='none' stroke='%23666' stroke-width='2'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 11px center;
+    background-color: #0d0e0f;
+}
 
-        /* ========= BUTTONS ========= */
-        .btn {
-            display: inline-flex; align-items: center; justify-content: center; gap: .5rem;
-            padding: .85rem 1.6rem; font-size: .92rem; font-weight: 700;
-            border-radius: var(--radius-sm); cursor: pointer;
-            transition: all .25s var(--ease); font-family: inherit; border: none; width: 100%;
-        }
-        .btn-primary {
-            background: linear-gradient(135deg, var(--primary), var(--primary-d));
-            color: #fff; box-shadow: 0 4px 16px rgba(99,102,241,.4);
-        }
-        .btn-primary:hover { transform: translateY(-2px); box-shadow: 0 8px 24px rgba(99,102,241,.55); filter: brightness(1.08); }
-        .btn-green {
-            background: linear-gradient(135deg, var(--emerald), var(--emerald-d));
-            color: #fff; box-shadow: 0 4px 16px rgba(16,185,129,.4);
-        }
-        .btn-green:hover { transform: translateY(-2px); box-shadow: 0 8px 24px rgba(16,185,129,.55); }
-        .btn-ghost {
-            background: rgba(255,255,255,.05); border: 1px solid var(--border); color: var(--text);
-        }
-        .btn-ghost:hover { background: rgba(255,255,255,.09); border-color: rgba(255,255,255,.18); transform: translateY(-1px); }
-        .btn:active { transform: translateY(0) !important; }
+/* ===== BUTTONS ===== */
+.ct-btn {
+    width: 100%;
+    background: var(--gold);
+    color: #0d0e0f;
+    border: none;
+    border-radius: var(--radius);
+    padding: 12px 20px;
+    font-family: var(--sans);
+    font-size: 13px;
+    font-weight: 700;
+    cursor: pointer;
+    letter-spacing: 0.02em;
+    transition: background 0.15s, transform 0.1s;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+}
+.ct-btn:hover { background: var(--gold-h); }
+.ct-btn:active { transform: scale(0.99); }
+.ct-btn-green {
+    background: #1a6644;
+    color: #6ee7b7;
+    border: 1px solid rgba(110,231,183,0.2);
+}
+.ct-btn-green:hover { background: #1e7a50; }
 
-        /* ========= SUB-NAV ========= */
-        .sub-nav {
-            display: flex; gap: .4rem;
-            background: rgba(6,10,20,.6); padding: .35rem;
-            border-radius: 12px; border: 1px solid var(--border); margin-bottom: 1.75rem;
-        }
-        .snb {
-            flex: 1; background: transparent; border: none; color: var(--muted);
-            padding: .55rem .8rem; border-radius: 8px;
-            font-weight: 700; font-size: .78rem; cursor: pointer;
-            transition: all .2s var(--ease); text-transform: uppercase; letter-spacing: .5px;
-            font-family: inherit;
-        }
-        .snb.active { background: var(--primary); color: #fff; box-shadow: 0 4px 12px rgba(99,102,241,.35); }
-        .snb:hover:not(.active) { color: var(--text); background: rgba(255,255,255,.05); }
+/* ===== SUB-NAV ===== */
+.ct-subnav {
+    display: flex;
+    gap: 4px;
+    background: #0d0e0f;
+    padding: 4px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    margin-bottom: 24px;
+}
+.ct-snb {
+    flex: 1;
+    background: transparent;
+    border: none;
+    color: var(--muted);
+    padding: 7px 10px;
+    border-radius: 5px;
+    font-weight: 700;
+    font-size: 11px;
+    cursor: pointer;
+    transition: all 0.15s;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    font-family: var(--sans);
+}
+.ct-snb.active {
+    background: var(--gold);
+    color: #0d0e0f;
+}
+.ct-snb:hover:not(.active) { color: #aaa; background: #1a1b1c; }
 
-        /* ========= ALERTS ========= */
-        .alert {
-            padding: .9rem 1.1rem; border-radius: var(--radius-sm); margin-bottom: 1.4rem;
-            display: flex; align-items: flex-start; gap: .7rem; font-size: .9rem; font-weight: 600;
-            border: 1px solid transparent; animation: fadeUp .3s var(--ease); line-height: 1.45;
-        }
-        .alert svg { flex-shrink: 0; margin-top: .05rem; }
-        .alert-error   { background: rgba(239,68,68,.09);  border-color: rgba(239,68,68,.22);  color: #fca5a5; }
-        .alert-success { background: rgba(16,185,129,.09); border-color: rgba(16,185,129,.22); color: #6ee7b7; }
-        .alert-warning { background: rgba(245,158,11,.09); border-color: rgba(245,158,11,.22); color: #fde68a; }
+/* ===== DEMO LINK ===== */
+.ct-demo-row { display: flex; justify-content: flex-end; margin-bottom: 10px; }
+.ct-demo-link {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--gold);
+    cursor: pointer;
+    opacity: 0.7;
+    transition: opacity 0.15s;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    text-decoration: none;
+}
+.ct-demo-link:hover { opacity: 1; }
 
-        /* ========= RESULT BOX ========= */
-        .result-wrap { margin-top: 1.75rem; animation: fadeUp .35s var(--ease); }
-        .result-label {
-            font-size: .78rem; font-weight: 700; color: var(--muted); margin-bottom: .5rem;
-            text-transform: uppercase; letter-spacing: .8px; display: flex; justify-content: space-between; align-items: center;
-        }
-        .result-box {
-            background: rgba(4,8,16,.85); border: 1px solid var(--border-hi);
-            border-radius: var(--radius-sm); padding: 1.25rem 3rem 1.25rem 1.25rem;
-            position: relative;
-        }
-        .result-text {
-            font-family: 'JetBrains Mono', monospace; font-size: .88rem;
-            color: #34d399; word-break: break-all; white-space: pre-wrap; line-height: 1.65;
-        }
-        .btn-copy {
-            position: absolute; top: .8rem; right: .8rem;
-            background: rgba(255,255,255,.05); border: 1px solid var(--border);
-            color: var(--muted); border-radius: 7px;
-            width: 34px; height: 34px; display: flex; align-items: center; justify-content: center;
-            cursor: pointer; transition: all .2s var(--ease);
-        }
-        .btn-copy:hover { background: rgba(99,102,241,.15); color: var(--primary); border-color: var(--primary); }
-        .copy-tip {
-            position: absolute; top: .8rem; right: 3.2rem;
-            background: var(--emerald); color: #000; font-size: .72rem; font-weight: 700;
-            padding: .2rem .55rem; border-radius: 5px;
-            opacity: 0; transform: translateX(5px); transition: all .2s var(--ease); pointer-events: none;
-        }
-        .copy-tip.show { opacity: 1; transform: translateX(0); }
+/* ===== RESULT ===== */
+.ct-result {
+    margin-top: 20px;
+    background: #0d0e0f;
+    border: 1px solid rgba(201,168,76,0.25);
+    border-radius: var(--radius);
+    padding: 14px 42px 14px 14px;
+    position: relative;
+}
+.ct-result-label {
+    font-family: var(--mono);
+    font-size: 10px;
+    letter-spacing: 0.1em;
+    color: var(--muted);
+    text-transform: uppercase;
+    margin-bottom: 8px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+}
+.ct-result-text {
+    font-family: var(--mono);
+    font-size: 12.5px;
+    color: var(--gold);
+    word-break: break-all;
+    white-space: pre-wrap;
+    line-height: 1.7;
+}
 
-        /* ========= DEMO LINK ========= */
-        .demo-row { display: flex; justify-content: flex-end; margin-bottom: .5rem; }
-        .demo-link {
-            font-size: .78rem; color: var(--primary); cursor: pointer;
-            font-weight: 600; display: inline-flex; align-items: center; gap: .3rem;
-            transition: color .2s;
-        }
-        .demo-link:hover { color: #818cf8; text-decoration: underline; }
+/* ===== COPY BUTTON ===== */
+.ct-copy-btn {
+    position: absolute;
+    top: 10px;
+    right: 10px;
+    background: #1a1b1c;
+    border: 1px solid var(--border);
+    color: var(--muted);
+    border-radius: 5px;
+    width: 28px;
+    height: 28px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: all 0.15s;
+}
+.ct-copy-btn:hover { border-color: var(--gold); color: var(--gold); }
+.ct-copy-tip {
+    position: absolute;
+    top: 10px;
+    right: 44px;
+    background: var(--gold);
+    color: #0d0e0f;
+    font-size: 10px;
+    font-weight: 700;
+    font-family: var(--mono);
+    padding: 3px 8px;
+    border-radius: 4px;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.2s;
+    white-space: nowrap;
+}
+.ct-copy-tip.show { opacity: 1; }
 
-        /* ========= MOBILE HEADER ========= */
-        .mob-hd {
-            display: none; background: var(--sidebar);
-            border-bottom: 1px solid var(--border);
-            padding: .9rem 1.25rem; justify-content: space-between; align-items: center;
-        }
-        .mob-hd select { width: auto; padding: .4rem .8rem; font-size: .82rem; }
+/* ===== KEY SIZE PICKER ===== */
+.ct-key-picker {
+    display: flex;
+    gap: 8px;
+    margin-bottom: 16px;
+}
+.ct-key-opt {
+    flex: 1;
+    background: #0d0e0f;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 10px 12px;
+    text-align: center;
+    cursor: pointer;
+    transition: all 0.15s;
+}
+.ct-key-opt:hover { border-color: rgba(201,168,76,0.35); }
+.ct-key-opt.selected { border-color: var(--gold); background: rgba(201,168,76,0.06); }
+.ct-key-opt-title { font-size: 13px; font-weight: 700; color: var(--text); }
+.ct-key-opt-sub { font-family: var(--mono); font-size: 10px; color: var(--muted); margin-top: 2px; }
 
-        /* ========= RESPONSIVE ========= */
-        @media (max-width: 860px) {
-            .wrap { grid-template-columns: 1fr; }
-            aside { display: none; }
-            .mob-hd { display: flex; }
-            main { padding: 1.25rem; }
-            .card { padding: 1.4rem; }
-            .fg-row { grid-template-columns: 1fr; }
-        }
-    </style>
+/* ===== MOBILE ===== */
+.ct-mob-hd {
+    display: none;
+    background: rgba(17, 18, 19, 0.88);
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
+    border-bottom: 1px solid var(--border);
+    padding: 12px 16px;
+    align-items: center;
+    justify-content: space-between;
+}
+.ct-mob-logo { font-size: 14px; font-weight: 700; color: var(--text); }
+.ct-mob-logo span { color: var(--gold); }
+
+@media (max-width: 768px) {
+    .ct-sidebar { display: none; }
+    .ct-mob-hd { display: flex; }
+    .ct-main { padding: 20px 16px; }
+    .ct-fg-row { grid-template-columns: 1fr; }
+    .ct-subnav { flex-wrap: wrap; }
+}
+</style>
 </head>
 <body>
 
+<!-- ===== ETHEREAL SHADOW BACKGROUND (Canvas) ===== -->
+<canvas id="ct-bg-canvas" aria-hidden="true"></canvas>
+
 <!-- Mobile Header -->
-<div class="mob-hd">
-    <div class="brand-name" style="font-size:1.2rem;">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="color:var(--primary)"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-        CryptoToolkit
-    </div>
-    <select onchange="location.href='?tool='+this.value">
-        <?php foreach (['caesar'=>'Caesar Cipher','xor'=>'XOR Cipher','sha256'=>'SHA-256 Hash','rsa'=>'RSA Cryptosystem','signature'=>'Digital Signature'] as $v=>$l): ?>
+<div class="ct-mob-hd">
+    <div class="ct-mob-logo">Crypto<span>Toolk</span></div>
+    <select class="ct-select" style="width:auto;padding:6px 10px;font-size:12px" onchange="location.href='?tool='+this.value">
+        <?php foreach (['caesar'=>'Caesar Cipher','xor'=>'XOR Cipher','sha256'=>'SHA-256','rsa'=>'RSA','signature'=>'Digital Signature'] as $v=>$l): ?>
             <option value="<?= $v ?>" <?= $tool===$v?'selected':'' ?>><?= $l ?></option>
         <?php endforeach; ?>
     </select>
 </div>
 
-<div class="wrap">
+<div class="ct-wrap">
 
-    <!-- ===== SIDEBAR ===== -->
-    <aside>
-        <div>
-            <div class="brand">
-                <div class="brand-name">
-                    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="color:var(--primary)"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-                    CryptoToolkit
-                </div>
-                <div class="brand-sub">Super Cryptography App</div>
-            </div>
-
-            <nav class="nav">
-                <?php
-                $nav_items = [
-                    'caesar'    => ['Caesar Cipher',        '<circle cx="12" cy="12" r="10"/><path d="M8 12h8M12 8l4 4-4 4"/>',                  ''],
-                    'xor'       => ['XOR Cipher',           '<path d="M4 12h16M12 4v16"/><path d="M8 8l8 8M16 8l-8 8"/>',                       ''],
-                    'sha256'    => ['SHA-256 Generator',    '<path d="M12 2v20M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/>',           ''],
-                    'rsa'       => ['RSA Generator & Encrypt','<rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',''],
-                    'signature' => ['Digital Signature',   '<path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/>', '+10'],
-                ];
-                foreach ($nav_items as $slug => [$label, $icon, $badge]): ?>
-                <a href="?tool=<?= $slug ?>" class="nav-item <?= $tool===$slug ? 'active' : '' ?>">
-                    <svg class="ni" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><?= $icon ?></svg>
-                    <?= $label ?>
-                    <?php if ($badge): ?><span class="nav-badge"><?= $badge ?></span><?php endif; ?>
-                </a>
-                <?php endforeach; ?>
-            </nav>
-        </div>
-
-        <div class="sidebar-footer">
-            <p>UTS Kriptografi (PjBL)</p>
-            <p style="margin-top:.25rem;">Dibuat oleh:<br><strong>Aditia Pratama</strong></p>
-            <p style="margin-top:.5rem; font-size:.72rem; color:var(--dark);">Teknik Informatika — Sem. 6</p>
-        </div>
-    </aside>
-
-    <!-- ===== MAIN ===== -->
-    <main>
+<!-- ===== SIDEBAR ===== -->
+<aside class="ct-sidebar">
+    <div class="ct-logo">
+        <div class="ct-logo-title">Crypto<span>Toolk</span></div>
+        <div class="ct-logo-sub">cryptography app</div>
+    </div>
+    <nav class="ct-nav">
         <?php
-        $titles = [
-            'caesar'    => ['Caesar Cipher',               'Enkripsi & dekripsi teks dengan metode pergeseran huruf (substitusi monoalfabetik). Kunci = jumlah pergeseran (1–25).'],
-            'xor'       => ['XOR Cipher',                  'Operasi bitwise A ⊕ B = C dan C ⊕ B = A (involusi). Output enkripsi ditampilkan dalam format Hexadecimal.'],
-            'sha256'    => ['SHA-256 Hashing Generator',   'Fungsi hash satu arah (one-way). Tidak dapat didekripsi. Mendukung Salt & HMAC-SHA256 untuk keamanan ekstra.'],
-            'rsa'       => ['RSA Cryptosystem (OpenSSL)',  'Kriptografi asimetris: Public Key untuk enkripsi, Private Key untuk dekripsi. Output Ciphertext dalam format Base64.'],
-            'signature' => ['Digital Signature — Sign & Verify', 'Membuktikan keaslian dokumen (Anti-Tampering). Private Key untuk menandatangani, Public Key untuk verifikasi.'],
+        $nav = [
+            'caesar'    => ['Caesar Cipher',          '<path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/>', ''],
+            'xor'       => ['XOR Cipher',             '<path d="M4 12h16M12 4v16"/><path d="M8 8l8 8M16 8l-8 8"/>',                                                                             ''],
+            'sha256'    => ['SHA-256 Generator',      '<path d="M12 2v20M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/>',                                                                 ''],
+            'rsa'       => ['RSA Generator & Encrypt','<rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',                                                ''],
+            'signature' => ['Digital Signature',      '<path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/>',                                              '+10'],
         ];
-        [$ptitle, $pdesc] = $titles[$tool];
+        foreach ($nav as $slug => [$label, $icon, $badge]):
         ?>
+        <a href="?tool=<?= $slug ?>" class="ct-nav-item <?= $tool===$slug?'active':'' ?>">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><?= $icon ?></svg>
+            <?= $label ?>
+            <?php if ($badge): ?><span class="ct-nav-badge"><?= $badge ?></span><?php endif; ?>
+        </a>
+        <?php endforeach; ?>
+    </nav>
+    <div class="ct-sidebar-footer">
+        UTS Kriptografi (PjBL)<br>
+        <strong>Aditia Pratama</strong>
+        Teknik Informatika — Sem. 6
+    </div>
+</aside>
 
-        <div class="page-hd">
-            <div class="page-title"><?= $ptitle ?></div>
-            <div class="page-desc"><?= $pdesc ?></div>
+<!-- ===== MAIN ===== -->
+<main class="ct-main">
+    <?php
+    $titles = [
+        'caesar'    => ['Caesar Cipher',                    'substitution cipher — monoalphabetic shift'],
+        'xor'       => ['XOR Cipher',                       'bitwise involusi — A ⊕ B = C, C ⊕ B = A'],
+        'sha256'    => ['SHA-256 Hashing Generator',        'one-way hash — tidak dapat dibalik'],
+        'rsa'       => ['RSA Cryptosystem',                 'asymmetric encryption — openssl'],
+        'signature' => ['Digital Signature — Sign & Verify','anti-tampering — private key sign, public key verify'],
+    ];
+    [$ptitle, $pdesc] = $titles[$tool];
+    ?>
+
+    <div class="ct-page-hd">
+        <div class="ct-page-title"><?= $ptitle ?></div>
+        <div class="ct-page-desc"><?= $pdesc ?></div>
+    </div>
+
+    <!-- Alerts -->
+    <?php if ($error): ?>
+    <div class="ct-alert ct-alert-error">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+        <?= htmlspecialchars($error) ?>
+    </div>
+    <?php endif; ?>
+    <?php if ($warning): ?>
+    <div class="ct-alert ct-alert-warning">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+        <?= htmlspecialchars($warning) ?>
+    </div>
+    <?php endif; ?>
+    <?php if ($success_msg): ?>
+    <div class="ct-alert ct-alert-success">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
+        <?= htmlspecialchars($success_msg) ?>
+    </div>
+    <?php endif; ?>
+
+    <!-- ===== CONTENT ===== -->
+    <?php switch($tool):
+
+    // ============================================
+    // A. CAESAR CIPHER
+    // ============================================
+    case 'caesar': ?>
+    <div class="ct-info">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+        <span>Rumus: <code>C = (P + K) mod 26</code> untuk enkripsi, <code>P = (C − K + 26) mod 26</code> untuk dekripsi. Hanya huruf yang digeser; angka dan simbol tetap.</span>
+    </div>
+    <div class="ct-demo-row">
+        <a class="ct-demo-link" onclick="fillDemo('c-msg','Kriptografi Semester Enam PjBL');document.getElementById('c-key').value=7;return false;">
+            ↺ isi contoh
+        </a>
+    </div>
+    <form method="POST" action="?tool=caesar">
+        <div class="ct-fg">
+            <label class="ct-label" for="c-msg">Pesan / Plaintext / Ciphertext</label>
+            <textarea class="ct-textarea" id="c-msg" name="message" placeholder="Masukkan teks di sini..." required><?= htmlspecialchars($message) ?></textarea>
         </div>
+        <div class="ct-fg-row">
+            <div class="ct-fg">
+                <label class="ct-label" for="c-key">Kunci Pergeseran (1 – 25)</label>
+                <input class="ct-input" type="number" id="c-key" name="key" value="<?= htmlspecialchars($key ?: '3') ?>" min="1" max="25" required>
+            </div>
+            <div class="ct-fg">
+                <label class="ct-label" for="c-act">Aksi</label>
+                <select class="ct-select" id="c-act" name="action">
+                    <option value="encrypt" <?= $action==='encrypt'?'selected':'' ?>>🔒 Enkripsi (Plaintext → Ciphertext)</option>
+                    <option value="decrypt" <?= $action==='decrypt'?'selected':'' ?>>🔓 Dekripsi (Ciphertext → Plaintext)</option>
+                </select>
+            </div>
+        </div>
+        <button type="submit" class="ct-btn">Proses Caesar Cipher</button>
+    </form>
+    <?php break;
 
-        <!-- Alerts -->
-        <?php if ($error): ?>
-        <div class="alert alert-error">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
-            <span><?= htmlspecialchars($error) ?></span>
+    // ============================================
+    // B. XOR CIPHER
+    // ============================================
+    case 'xor': ?>
+    <div class="ct-info">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+        <span>Sifat involusi: <code>A ⊕ B = C</code> dan <code>C ⊕ B = A</code>. Enkripsi dan dekripsi menggunakan kunci yang sama. Untuk dekripsi, paste output Hex dari enkripsi.</span>
+    </div>
+    <div class="ct-demo-row">
+        <a class="ct-demo-link" onclick="fillDemo('x-msg','Kriptografi Web adalah mata kuliah yang menyenangkan!');fillDemo('x-key','KunciPjBL2026');return false;">
+            ↺ isi contoh
+        </a>
+    </div>
+    <form method="POST" action="?tool=xor">
+        <div class="ct-fg">
+            <label class="ct-label" for="x-msg">Pesan (Plaintext untuk enkripsi / Hex untuk dekripsi)</label>
+            <textarea class="ct-textarea ct-mono" id="x-msg" name="message" placeholder="Enkripsi: teks biasa | Dekripsi: teks Hex" required><?= htmlspecialchars($message) ?></textarea>
+        </div>
+        <div class="ct-fg-row">
+            <div class="ct-fg">
+                <label class="ct-label" for="x-key">Kunci XOR (String bebas)</label>
+                <input class="ct-input" type="text" id="x-key" name="key" value="<?= htmlspecialchars($key) ?>" placeholder="Contoh: KunciRahasia123" required>
+            </div>
+            <div class="ct-fg">
+                <label class="ct-label" for="x-act">Aksi</label>
+                <select class="ct-select" id="x-act" name="action">
+                    <option value="encrypt" <?= $action==='encrypt'?'selected':'' ?>>🔒 Enkripsi (Plain → Hex)</option>
+                    <option value="decrypt" <?= $action==='decrypt'?'selected':'' ?>>🔓 Dekripsi (Hex → Plain)</option>
+                </select>
+            </div>
+        </div>
+        <button type="submit" class="ct-btn">Proses XOR Cipher</button>
+    </form>
+    <?php break;
+
+    // ============================================
+    // C. SHA-256
+    // ============================================
+    case 'sha256': ?>
+    <div class="ct-info">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+        <span>Fungsi hash <code>satu arah</code> — tidak bisa dibalik. Efek Avalanche: ubah 1 karakter maka seluruh hash berubah total. HMAC-SHA256 lebih aman untuk autentikasi.</span>
+    </div>
+    <div class="ct-demo-row">
+        <a class="ct-demo-link" onclick="fillDemo('h-msg','Aditia Pratama - UTS Kriptografi 2026');fillDemo('h-salt','GaramRahasia');document.getElementById('h-hmac').checked=true;return false;">
+            ↺ isi contoh
+        </a>
+    </div>
+    <form method="POST" action="?tool=sha256">
+        <div class="ct-fg">
+            <label class="ct-label" for="h-msg">Data yang akan di-Hash</label>
+            <textarea class="ct-textarea" id="h-msg" name="message" placeholder="Masukkan teks, password, atau dokumen..." required><?= htmlspecialchars($message) ?></textarea>
+        </div>
+        <div class="ct-fg-row">
+            <div class="ct-fg">
+                <label class="ct-label" for="h-salt">Salt (Opsional)</label>
+                <input class="ct-input" type="text" id="h-salt" name="salt" value="<?= htmlspecialchars($salt) ?>" placeholder="Contoh: s3cur3_salt_2026">
+            </div>
+            <div class="ct-fg ct-fg-check">
+                <input type="checkbox" id="h-hmac" name="use_hmac" value="1" <?= $use_hmac?'checked':'' ?>>
+                <label class="ct-label" for="h-hmac">Gunakan HMAC-SHA256 <small style="opacity:.6">(Salt wajib diisi)</small></label>
+            </div>
+        </div>
+        <button type="submit" class="ct-btn">Generate SHA-256 Hash</button>
+    </form>
+    <?php break;
+
+    // ============================================
+    // D. RSA
+    // ============================================
+    case 'rsa': ?>
+    <div class="ct-subnav">
+        <button class="ct-snb <?= $rsa_action==='generate'?'active':'' ?>" onclick="showPanel('rsa','generate',this)">1. Generate Keypair</button>
+        <button class="ct-snb <?= $rsa_action==='encrypt'?'active':'' ?>"  onclick="showPanel('rsa','encrypt',this)">2. RSA Encrypt</button>
+        <button class="ct-snb <?= $rsa_action==='decrypt'?'active':'' ?>"  onclick="showPanel('rsa','decrypt',this)">3. RSA Decrypt</button>
+    </div>
+
+    <div id="rsa-generate" style="display:<?= $rsa_action==='generate'?'block':'none' ?>">
+        <div class="ct-info">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+            <span>Generate dulu keypair RSA, lalu salin <code>Public Key</code> ke tab Encrypt dan <code>Private Key</code> ke tab Decrypt.</span>
+        </div>
+        <form method="POST" action="?tool=rsa">
+            <input type="hidden" name="rsa_action" value="generate">
+            <div class="ct-fg">
+                <label class="ct-label">Ukuran Kunci (Key Bits)</label>
+                <select class="ct-select" name="key_bits">
+                    <option value="1024" <?= $key_bits==='1024'?'selected':'' ?>>1024-bit — Cepat (demo)</option>
+                    <option value="2048" <?= $key_bits==='2048'?'selected':'' ?>>2048-bit — Standar ✅ Rekomendasi</option>
+                    <option value="4096" <?= $key_bits==='4096'?'selected':'' ?>>4096-bit — Sangat Aman (lambat)</option>
+                </select>
+            </div>
+            <button type="submit" class="ct-btn">Generate RSA Keypair Baru</button>
+        </form>
+        <?php if ($rsa_action==='generate' && $public_key && $private_key): ?>
+        <div style="margin-top:24px">
+            <?= keybox('rsa-pub',  'PUBLIC KEY — untuk Enkripsi (boleh dibagikan)', $public_key) ?>
+            <?= keybox('rsa-priv', 'PRIVATE KEY — untuk Dekripsi (RAHASIA!)', $private_key) ?>
         </div>
         <?php endif; ?>
-        <?php if ($warning): ?>
-        <div class="alert alert-warning">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
-            <span><?= htmlspecialchars($warning) ?></span>
+    </div>
+
+    <div id="rsa-encrypt" style="display:<?= $rsa_action==='encrypt'?'block':'none' ?>">
+        <form method="POST" action="?tool=rsa">
+            <input type="hidden" name="rsa_action" value="encrypt">
+            <div class="ct-fg">
+                <label class="ct-label">Pesan Plaintext</label>
+                <textarea class="ct-textarea" name="message" placeholder="Pesan yang ingin dienkripsi..." required><?= htmlspecialchars($message) ?></textarea>
+            </div>
+            <div class="ct-fg">
+                <label class="ct-label">Public Key (Format PEM)</label>
+                <textarea class="ct-textarea ct-mono" name="public_key" rows="5" placeholder="-----BEGIN PUBLIC KEY-----&#10;...&#10;-----END PUBLIC KEY-----" required><?= htmlspecialchars($public_key) ?></textarea>
+            </div>
+            <button type="submit" class="ct-btn">Enkripsi dengan RSA</button>
+        </form>
+    </div>
+
+    <div id="rsa-decrypt" style="display:<?= $rsa_action==='decrypt'?'block':'none' ?>">
+        <form method="POST" action="?tool=rsa">
+            <input type="hidden" name="rsa_action" value="decrypt">
+            <div class="ct-fg">
+                <label class="ct-label">Ciphertext (Format Base64)</label>
+                <textarea class="ct-textarea ct-mono" name="message" placeholder="Paste ciphertext Base64 hasil enkripsi..." required><?= htmlspecialchars($message) ?></textarea>
+            </div>
+            <div class="ct-fg">
+                <label class="ct-label">Private Key (Format PEM)</label>
+                <textarea class="ct-textarea ct-mono" name="private_key" rows="5" placeholder="-----BEGIN RSA PRIVATE KEY-----&#10;...&#10;-----END RSA PRIVATE KEY-----" required><?= htmlspecialchars($private_key) ?></textarea>
+            </div>
+            <button type="submit" class="ct-btn ct-btn-green">Dekripsi dengan RSA</button>
+        </form>
+    </div>
+    <?php break;
+
+    // ============================================
+    // E. DIGITAL SIGNATURE
+    // ============================================
+    case 'signature': ?>
+    <div class="ct-subnav">
+        <button class="ct-snb <?= $sig_action==='generate'?'active':'' ?>" onclick="showPanel('sig','generate',this)">1. Generate Keypair</button>
+        <button class="ct-snb <?= $sig_action==='sign'?'active':'' ?>"     onclick="showPanel('sig','sign',this)">2. Tanda Tangani</button>
+        <button class="ct-snb <?= $sig_action==='verify'?'active':'' ?>"   onclick="showPanel('sig','verify',this)">3. Verifikasi</button>
+    </div>
+
+    <div id="sig-generate" style="display:<?= $sig_action==='generate'?'block':'none' ?>">
+        <div class="ct-info">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+            <span><code>Private Key</code> digunakan untuk menandatangani. <code>Public Key</code> dibagikan untuk verifikasi.</span>
+        </div>
+        <form method="POST" action="?tool=signature">
+            <input type="hidden" name="sig_action" value="generate">
+            <button type="submit" class="ct-btn">Generate RSA Keypair Baru</button>
+        </form>
+        <?php if ($sig_action==='generate' && $public_key && $private_key): ?>
+        <div style="margin-top:24px">
+            <?= keybox('sig-pub',  'PUBLIC KEY — Bagikan ke verifikator', $public_key) ?>
+            <?= keybox('sig-priv', 'PRIVATE KEY — Gunakan untuk tanda tangan (RAHASIA!)', $private_key) ?>
         </div>
         <?php endif; ?>
-        <?php if ($success_msg): ?>
-        <div class="alert alert-success">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
-            <span><?= htmlspecialchars($success_msg) ?></span>
+    </div>
+
+    <div id="sig-sign" style="display:<?= $sig_action==='sign'?'block':'none' ?>">
+        <div class="ct-demo-row">
+            <a class="ct-demo-link" onclick="fillDemo('ss-msg','Transfer ke Budi: Rp 5.000.000 — Tanggal: <?= date('d/m/Y') ?>');return false;">
+                ↺ isi contoh
+            </a>
         </div>
-        <?php endif; ?>
-
-        <!-- ===== CARD UTAMA ===== -->
-        <div class="card">
-        <?php switch($tool):
-
-            // ============================================
-            // A. CAESAR CIPHER
-            // ============================================
-            case 'caesar': ?>
-            <div class="info-bar">
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
-                <span>Rumus: <strong>C = (P + K) mod 26</strong> untuk enkripsi, <strong>P = (C − K + 26) mod 26</strong> untuk dekripsi. Hanya huruf yang digeser; angka dan simbol tetap.</span>
+        <form method="POST" action="?tool=signature">
+            <input type="hidden" name="sig_action" value="sign">
+            <div class="ct-fg">
+                <label class="ct-label">Isi Dokumen / Surat / Transaksi</label>
+                <textarea class="ct-textarea" id="ss-msg" name="message" placeholder="Contoh: Surat kuasa atau transaksi keuangan..." required><?= htmlspecialchars($message) ?></textarea>
             </div>
-            <div class="demo-row">
-                <span class="demo-link" onclick="fillDemo('caesar-msg','Kriptografi Semester Enam PjBL');document.getElementById('caesar-key').value=7;">
-                    <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38"/></svg> Isi Contoh
-                </span>
+            <div class="ct-fg">
+                <label class="ct-label">Private Key Anda (Format PEM)</label>
+                <textarea class="ct-textarea ct-mono" name="private_key" rows="5" placeholder="-----BEGIN RSA PRIVATE KEY-----&#10;...&#10;-----END RSA PRIVATE KEY-----" required><?= htmlspecialchars($private_key) ?></textarea>
             </div>
-            <form method="POST" action="?tool=caesar">
-                <div class="fg">
-                    <label for="c-msg">Pesan / Plaintext / Ciphertext</label>
-                    <textarea id="c-msg" name="message" placeholder="Masukkan teks di sini..." required><?= htmlspecialchars($message) ?></textarea>
-                </div>
-                <div class="fg-row">
-                    <div class="fg">
-                        <label for="c-key">Kunci Pergeseran (1 – 25)</label>
-                        <input type="number" id="c-key" name="key" value="<?= htmlspecialchars($key ?: '3') ?>" min="1" max="25" required>
-                    </div>
-                    <div class="fg">
-                        <label for="c-act">Aksi</label>
-                        <select id="c-act" name="action">
-                            <option value="encrypt" <?= $action==='encrypt'?'selected':'' ?>>🔒 Enkripsi (Plaintext → Ciphertext)</option>
-                            <option value="decrypt" <?= $action==='decrypt'?'selected':'' ?>>🔓 Dekripsi (Ciphertext → Plaintext)</option>
-                        </select>
-                    </div>
-                </div>
-                <button type="submit" class="btn btn-primary">
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
-                    Proses Caesar Cipher
-                </button>
-            </form>
-            <?php break;
+            <button type="submit" class="ct-btn">Tanda Tangani Dokumen</button>
+        </form>
+    </div>
 
-            // ============================================
-            // B. XOR CIPHER
-            // ============================================
-            case 'xor': ?>
-            <div class="info-bar">
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
-                <span>Sifat involusi: <strong>A ⊕ B = C</strong> dan <strong>C ⊕ B = A</strong>. Enkripsi menggunakan kunci yang sama dengan dekripsi. Untuk dekripsi, paste output Hex dari enkripsi.</span>
+    <div id="sig-verify" style="display:<?= $sig_action==='verify'?'block':'none' ?>">
+        <form method="POST" action="?tool=signature">
+            <input type="hidden" name="sig_action" value="verify">
+            <div class="ct-fg">
+                <label class="ct-label">Isi Dokumen yang Diterima</label>
+                <textarea class="ct-textarea" name="message" placeholder="Paste isi dokumen asli yang ingin diverifikasi..." required><?= htmlspecialchars($message) ?></textarea>
             </div>
-            <div class="demo-row">
-                <span class="demo-link" onclick="fillDemo('x-msg','Kriptografi Web adalah mata kuliah yang menyenangkan!');fillDemo('x-key','KunciPjBL2026');">
-                    <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38"/></svg> Isi Contoh
-                </span>
+            <div class="ct-fg">
+                <label class="ct-label">Signature Digital (Base64)</label>
+                <textarea class="ct-textarea ct-mono" name="signature" placeholder="Paste signature Base64 di sini..." required><?= htmlspecialchars($signature_val) ?></textarea>
             </div>
-            <form method="POST" action="?tool=xor">
-                <div class="fg">
-                    <label for="x-msg">Pesan (Plaintext untuk enkripsi / Hex untuk dekripsi)</label>
-                    <textarea id="x-msg" name="message" class="mono" placeholder="Enkripsi: teks biasa | Dekripsi: teks Hex (contoh: 6b756e6369)" required><?= htmlspecialchars($message) ?></textarea>
-                </div>
-                <div class="fg-row">
-                    <div class="fg">
-                        <label for="x-key">Kunci XOR (String bebas)</label>
-                        <input type="text" id="x-key" name="key" value="<?= htmlspecialchars($key) ?>" placeholder="Contoh: KunciRahasia123" required>
-                    </div>
-                    <div class="fg">
-                        <label for="x-act">Aksi</label>
-                        <select id="x-act" name="action">
-                            <option value="encrypt" <?= $action==='encrypt'?'selected':'' ?>>🔒 Enkripsi (Plain → Hex)</option>
-                            <option value="decrypt" <?= $action==='decrypt'?'selected':'' ?>>🔓 Dekripsi (Hex → Plain)</option>
-                        </select>
-                    </div>
-                </div>
-                <button type="submit" class="btn btn-primary">
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>
-                    Proses XOR Cipher
-                </button>
-            </form>
-            <?php break;
+            <div class="ct-fg">
+                <label class="ct-label">Public Key Pengirim (Format PEM)</label>
+                <textarea class="ct-textarea ct-mono" name="public_key" rows="5" placeholder="-----BEGIN PUBLIC KEY-----&#10;...&#10;-----END PUBLIC KEY-----" required><?= htmlspecialchars($public_key) ?></textarea>
+            </div>
+            <button type="submit" class="ct-btn ct-btn-green">Verifikasi Keaslian Dokumen</button>
+        </form>
+    </div>
+    <?php break;
 
-            // ============================================
-            // C. SHA-256 HASHING
-            // ============================================
-            case 'sha256': ?>
-            <div class="info-bar">
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
-                <span>Fungsi hash <strong>satu arah</strong> — tidak bisa dibalik. Efek Avalanche: ubah 1 karakter maka seluruh hash berubah total. HMAC-SHA256 lebih aman untuk autentikasi.</span>
-            </div>
-            <div class="demo-row">
-                <span class="demo-link" onclick="fillDemo('h-msg','Aditia Pratama - UTS Kriptografi 2026');fillDemo('h-salt','GaramRahasia');document.getElementById('h-hmac').checked=true;">
-                    <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38"/></svg> Isi Contoh
-                </span>
-            </div>
-            <form method="POST" action="?tool=sha256">
-                <div class="fg">
-                    <label for="h-msg">Data yang akan di-Hash</label>
-                    <textarea id="h-msg" name="message" placeholder="Masukkan teks, password, atau dokumen..." required><?= htmlspecialchars($message) ?></textarea>
-                </div>
-                <div class="fg-row">
-                    <div class="fg">
-                        <label for="h-salt">Salt (Opsional — untuk keamanan tambahan)</label>
-                        <input type="text" id="h-salt" name="salt" value="<?= htmlspecialchars($salt) ?>" placeholder="Contoh: s3cur3_salt_2026">
-                    </div>
-                    <div class="fg fg-check">
-                        <input type="checkbox" id="h-hmac" name="use_hmac" value="1" <?= $use_hmac?'checked':'' ?>>
-                        <label for="h-hmac">Gunakan Mode HMAC-SHA256 <small style="color:var(--muted)">(Salt wajib diisi)</small></label>
-                    </div>
-                </div>
-                <button type="submit" class="btn btn-primary">
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 8v8M8 12h8"/></svg>
-                    Generate SHA-256 Hash
-                </button>
-            </form>
-            <?php break;
+    endswitch; ?>
 
-            // ============================================
-            // D. RSA CRYPTOSYSTEM
-            // ============================================
-            case 'rsa': ?>
-            <div class="sub-nav">
-                <button class="snb <?= $rsa_action==='generate'?'active':'' ?>" onclick="showPanel('rsa','generate',this)">1. Generate Keypair</button>
-                <button class="snb <?= $rsa_action==='encrypt'?'active':'' ?>"  onclick="showPanel('rsa','encrypt',this)">2. RSA Encrypt</button>
-                <button class="snb <?= $rsa_action==='decrypt'?'active':'' ?>"  onclick="showPanel('rsa','decrypt',this)">3. RSA Decrypt</button>
-            </div>
+    <!-- ===== OUTPUT ===== -->
+    <?php if ($output !== null && $_SERVER['REQUEST_METHOD']==='POST'): ?>
+    <div class="ct-result" style="margin-top:24px">
+        <div class="ct-result-label">
+            <span>hasil output</span>
+            <span style="font-family:var(--mono);font-size:10px;color:var(--muted)"><?= strlen((string)$output) ?> karakter</span>
+        </div>
+        <div class="ct-result-text" id="res-out"><?= htmlspecialchars((string)$output) ?></div>
+        <button class="ct-copy-btn" onclick="copyEl('res-out')" title="Salin Hasil">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+        </button>
+        <div class="ct-copy-tip" id="res-out-tip">Tersalin!</div>
+    </div>
+    <?php endif; ?>
 
-            <!-- Generate -->
-            <div id="rsa-generate" style="display:<?= $rsa_action==='generate'?'block':'none' ?>">
-                <div class="info-bar">
-                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
-                    <span>Generate dulu keypair RSA, lalu salin <strong>Public Key</strong> ke tab Encrypt dan <strong>Private Key</strong> ke tab Decrypt.</span>
-                </div>
-                <form method="POST" action="?tool=rsa">
-                    <input type="hidden" name="rsa_action" value="generate">
-                    <div class="fg">
-                        <label>Ukuran Kunci (Key Bits)</label>
-                        <select name="key_bits">
-                            <option value="1024" <?= $key_bits==='1024'?'selected':'' ?>>1024-bit — Cepat (demo)</option>
-                            <option value="2048" <?= $key_bits==='2048'?'selected':'' ?>>2048-bit — Standar ✅ Rekomendasi</option>
-                            <option value="4096" <?= $key_bits==='4096'?'selected':'' ?>>4096-bit — Sangat Aman (lambat)</option>
-                        </select>
-                    </div>
-                    <button type="submit" class="btn btn-primary">
-                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
-                        Generate RSA Keypair Baru
-                    </button>
-                </form>
-                <?php if ($rsa_action==='generate' && $public_key && $private_key): ?>
-                <div style="margin-top:1.75rem">
-                    <div class="fg"><?= keybox('rsa-pub', 'PUBLIC KEY — untuk Enkripsi (boleh dibagikan)', $public_key) ?></div>
-                    <div class="fg"><?= keybox('rsa-priv', 'PRIVATE KEY — untuk Dekripsi (RAHASIA!)', $private_key) ?></div>
-                </div>
-                <?php endif; ?>
-            </div>
-
-            <!-- Encrypt -->
-            <div id="rsa-encrypt" style="display:<?= $rsa_action==='encrypt'?'block':'none' ?>">
-                <form method="POST" action="?tool=rsa">
-                    <input type="hidden" name="rsa_action" value="encrypt">
-                    <div class="fg">
-                        <label>Pesan Plaintext</label>
-                        <textarea name="message" placeholder="Pesan yang ingin dienkripsi..." required><?= htmlspecialchars($message) ?></textarea>
-                    </div>
-                    <div class="fg">
-                        <label>Public Key (Format PEM)</label>
-                        <textarea name="public_key" class="mono" rows="5" placeholder="-----BEGIN PUBLIC KEY-----&#10;...&#10;-----END PUBLIC KEY-----" required><?= htmlspecialchars($public_key) ?></textarea>
-                    </div>
-                    <button type="submit" class="btn btn-primary">
-                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
-                        Enkripsi dengan RSA
-                    </button>
-                </form>
-            </div>
-
-            <!-- Decrypt -->
-            <div id="rsa-decrypt" style="display:<?= $rsa_action==='decrypt'?'block':'none' ?>">
-                <form method="POST" action="?tool=rsa">
-                    <input type="hidden" name="rsa_action" value="decrypt">
-                    <div class="fg">
-                        <label>Ciphertext (Format Base64)</label>
-                        <textarea name="message" class="mono" placeholder="Paste ciphertext Base64 hasil enkripsi..." required><?= htmlspecialchars($message) ?></textarea>
-                    </div>
-                    <div class="fg">
-                        <label>Private Key (Format PEM)</label>
-                        <textarea name="private_key" class="mono" rows="5" placeholder="-----BEGIN RSA PRIVATE KEY-----&#10;...&#10;-----END RSA PRIVATE KEY-----" required><?= htmlspecialchars($private_key) ?></textarea>
-                    </div>
-                    <button type="submit" class="btn btn-green">
-                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg>
-                        Dekripsi dengan RSA
-                    </button>
-                </form>
-            </div>
-            <?php break;
-
-            // ============================================
-            // E. DIGITAL SIGNATURE
-            // ============================================
-            case 'signature': ?>
-            <div class="sub-nav">
-                <button class="snb <?= $sig_action==='generate'?'active':'' ?>" onclick="showPanel('sig','generate',this)">1. Generate Keypair</button>
-                <button class="snb <?= $sig_action==='sign'?'active':'' ?>"     onclick="showPanel('sig','sign',this)">2. Tanda Tangani</button>
-                <button class="snb <?= $sig_action==='verify'?'active':'' ?>"   onclick="showPanel('sig','verify',this)">3. Verifikasi</button>
-            </div>
-
-            <!-- Generate -->
-            <div id="sig-generate" style="display:<?= $sig_action==='generate'?'block':'none' ?>">
-                <div class="info-bar">
-                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
-                    <span>Generate keypair RSA terlebih dahulu. <strong>Private Key</strong> digunakan untuk <em>menandatangani</em>, <strong>Public Key</strong> dibagikan untuk <em>verifikasi</em>.</span>
-                </div>
-                <form method="POST" action="?tool=signature">
-                    <input type="hidden" name="sig_action" value="generate">
-                    <button type="submit" class="btn btn-primary">
-                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
-                        Generate RSA Keypair Baru
-                    </button>
-                </form>
-                <?php if ($sig_action==='generate' && $public_key && $private_key): ?>
-                <div style="margin-top:1.75rem">
-                    <div class="fg"><?= keybox('sig-pub', 'PUBLIC KEY — Bagikan ke verifikator', $public_key) ?></div>
-                    <div class="fg"><?= keybox('sig-priv', 'PRIVATE KEY — Gunakan untuk tanda tangan (RAHASIA!)', $private_key) ?></div>
-                </div>
-                <?php endif; ?>
-            </div>
-
-            <!-- Sign -->
-            <div id="sig-sign" style="display:<?= $sig_action==='sign'?'block':'none' ?>">
-                <div class="demo-row">
-                    <span class="demo-link" onclick="fillDemo('ss-msg','Transfer ke Budi: Rp 5.000.000 — Tanggal: <?= date('d/m/Y') ?>');">
-                        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38"/></svg> Isi Contoh
-                    </span>
-                </div>
-                <form method="POST" action="?tool=signature">
-                    <input type="hidden" name="sig_action" value="sign">
-                    <div class="fg">
-                        <label>Isi Dokumen / Surat / Transaksi</label>
-                        <textarea id="ss-msg" name="message" placeholder="Contoh: Surat kuasa atau transaksi keuangan..." required><?= htmlspecialchars($message) ?></textarea>
-                    </div>
-                    <div class="fg">
-                        <label>Private Key Anda (Format PEM)</label>
-                        <textarea name="private_key" class="mono" rows="5" placeholder="-----BEGIN RSA PRIVATE KEY-----&#10;...&#10;-----END RSA PRIVATE KEY-----" required><?= htmlspecialchars($private_key) ?></textarea>
-                    </div>
-                    <button type="submit" class="btn btn-primary">
-                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
-                        Tanda Tangani Dokumen (Sign)
-                    </button>
-                </form>
-            </div>
-
-            <!-- Verify -->
-            <div id="sig-verify" style="display:<?= $sig_action==='verify'?'block':'none' ?>">
-                <form method="POST" action="?tool=signature">
-                    <input type="hidden" name="sig_action" value="verify">
-                    <div class="fg">
-                        <label>Isi Dokumen yang Diterima</label>
-                        <textarea name="message" placeholder="Paste isi dokumen asli yang ingin diverifikasi..." required><?= htmlspecialchars($message) ?></textarea>
-                    </div>
-                    <div class="fg">
-                        <label>Signature Digital (Base64)</label>
-                        <textarea name="signature" class="mono" placeholder="Paste signature Base64 di sini..." required><?= htmlspecialchars($signature) ?></textarea>
-                    </div>
-                    <div class="fg">
-                        <label>Public Key Pengirim (Format PEM)</label>
-                        <textarea name="public_key" class="mono" rows="5" placeholder="-----BEGIN PUBLIC KEY-----&#10;...&#10;-----END PUBLIC KEY-----" required><?= htmlspecialchars($public_key) ?></textarea>
-                    </div>
-                    <button type="submit" class="btn btn-green">
-                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 12l2 2 4-4m6 2a9 9 0 1 1-18 0 9 9 0 0 1 18 0z"/></svg>
-                        Verifikasi Keaslian Dokumen
-                    </button>
-                </form>
-            </div>
-            <?php break;
-
-        endswitch; ?>
-
-            <!-- ===== OUTPUT RESULT ===== -->
-            <?php if ($output !== null && $_SERVER['REQUEST_METHOD']==='POST'): ?>
-            <div class="result-wrap">
-                <div class="result-label">
-                    <span>Output Hasil</span>
-                    <span style="font-size:.75rem;color:var(--muted)"><?= strlen((string)$output) ?> karakter</span>
-                </div>
-                <div class="result-box">
-                    <div class="result-text" id="res-out"><?= htmlspecialchars((string)$output) ?></div>
-                    <button class="btn-copy" onclick="copyEl('res-out')" title="Salin Hasil">
-                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-                    </button>
-                    <div class="copy-tip" id="res-out-tip">Tersalin!</div>
-                </div>
-            </div>
-            <?php endif; ?>
-
-        </div><!-- /card -->
-    </main>
+</main>
 </div>
 
-<?php
-// Helper: render readonly textarea + copy button untuk public/private key
-function keybox(string $id, string $lbl, string $val): string {
-    $escaped = htmlspecialchars($val);
-    return "
-    <label>{$lbl}</label>
-    <div style='position:relative'>
-        <textarea class='mono' id='{$id}' rows='5' readonly style='padding-right:3rem'>{$escaped}</textarea>
-        <button type='button' class='btn-copy' onclick=\"copyEl('{$id}')\" title='Salin'>
-            <svg width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><rect x='9' y='9' width='13' height='13' rx='2'/><path d='M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1'/></svg>
-        </button>
-        <div class='copy-tip' id='{$id}-tip'>Tersalin!</div>
-    </div>";
-}
-?>
-
 <script>
-// Salin teks dari elemen (textarea/div)
 function copyEl(id) {
     const el  = document.getElementById(id);
     const tip = document.getElementById(id + '-tip');
     const txt = (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') ? el.value : el.innerText;
     navigator.clipboard.writeText(txt).then(() => {
         if (tip) { tip.classList.add('show'); setTimeout(() => tip.classList.remove('show'), 2000); }
-    }).catch(() => {
-        // Fallback untuk browser lama
-        el.select && el.select();
-        document.execCommand('copy');
-    });
+    }).catch(() => { el.select && el.select(); document.execCommand('copy'); });
 }
 
-// Isi field demo
 function fillDemo(id, val) {
     const el = document.getElementById(id);
     if (el) el.value = val;
 }
 
-// Mobile nav
-function navigateToTool(val) { location.href = '?tool=' + val; }
-
-// Tampilkan panel tab (RSA & Signature)
 function showPanel(prefix, mode, btn) {
-    // Sembunyikan semua panel dengan prefix yg sama
     document.querySelectorAll('[id^="' + prefix + '-"]').forEach(p => p.style.display = 'none');
-    // Nonaktifkan semua tombol di sub-nav yang sama
-    btn.closest('.sub-nav').querySelectorAll('.snb').forEach(b => b.classList.remove('active'));
-    // Tampilkan panel & aktifkan tombol
+    btn.closest('.ct-subnav').querySelectorAll('.ct-snb').forEach(b => b.classList.remove('active'));
     const panel = document.getElementById(prefix + '-' + mode);
     if (panel) panel.style.display = 'block';
     btn.classList.add('active');
 }
+</script>
+
+<script>
+// ===== ETHEREAL SHADOW — Canvas Animation =====
+(function() {
+    const canvas = document.getElementById('ct-bg-canvas');
+    const ctx    = canvas.getContext('2d');
+    let W, H;
+
+    const blobs = [
+        { x:0.35, y:0.40, rx:0.38, ry:0.30, hue:38,  sat:70, lit:38, alpha:0.22, spd:0.0004  },
+        { x:0.60, y:0.55, rx:0.30, ry:0.25, hue:28,  sat:60, lit:30, alpha:0.16, spd:0.0003  },
+        { x:0.50, y:0.30, rx:0.45, ry:0.20, hue:48,  sat:55, lit:45, alpha:0.12, spd:0.0005  },
+        { x:0.25, y:0.65, rx:0.25, ry:0.28, hue:20,  sat:50, lit:25, alpha:0.10, spd:0.00035 },
+        { x:0.75, y:0.35, rx:0.28, ry:0.22, hue:55,  sat:65, lit:42, alpha:0.09, spd:0.00045 },
+    ];
+
+    function noise(x, y) {
+        const X=Math.floor(x), Y=Math.floor(y), fx=x-X, fy=y-Y;
+        const u=fx*fx*(3-2*fx), v=fy*fy*(3-2*fy);
+        const r=n=>{let s=Math.sin(n*127.1+n*311.7)*43758.5453;return s-Math.floor(s);};
+        return r(X+Y*57)*(1-u)*(1-v)+r(X+1+Y*57)*u*(1-v)+r(X+(Y+1)*57)*(1-u)*v+r(X+1+(Y+1)*57)*u*v;
+    }
+
+    function drawBlob(b, ts) {
+        const cx = W*(b.x+0.08*Math.sin(ts*b.spd+b.hue));
+        const cy = H*(b.y+0.06*Math.cos(ts*b.spd*0.8+b.hue));
+        const rx = W*(b.rx+0.04*Math.sin(ts*b.spd*0.6));
+        const ry = H*(b.ry+0.04*Math.cos(ts*b.spd*0.5));
+        const hue = (b.hue + ts*b.spd*0.4) % 360;
+        const rMax = Math.max(rx, ry);
+        const grad = ctx.createRadialGradient(cx,cy,0,cx,cy,rMax);
+        grad.addColorStop(0,   `hsla(${hue},${b.sat}%,${b.lit}%,${b.alpha})`);
+        grad.addColorStop(0.5, `hsla(${hue},${b.sat-10}%,${b.lit-8}%,${b.alpha*0.5})`);
+        grad.addColorStop(1,   `hsla(${hue},${b.sat}%,${b.lit}%,0)`);
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.scale(rx/rMax, ry/rMax);
+        ctx.beginPath();
+        const steps=80;
+        for(let i=0;i<=steps;i++){
+            const a=(i/steps)*Math.PI*2;
+            const nv=noise(Math.cos(a)*2+ts*b.spd*0.2, Math.sin(a)*2+ts*b.spd*0.15);
+            const warp=0.85+nv*0.3;
+            const px=Math.cos(a)*rMax*warp, py=Math.sin(a)*rMax*warp;
+            i===0?ctx.moveTo(px,py):ctx.lineTo(px,py);
+        }
+        ctx.closePath();
+        ctx.fillStyle = grad;
+        ctx.filter = 'blur(40px)';
+        ctx.fill();
+        ctx.restore();
+    }
+
+    function frame(ts) {
+        ctx.clearRect(0,0,W,H);
+        ctx.fillStyle='#0d0e0f';
+        ctx.fillRect(0,0,W,H);
+        ctx.filter='none';
+        blobs.forEach(b=>drawBlob(b,ts));
+        // grain
+        const g=ctx.createImageData(W,H),d=g.data;
+        for(let i=0;i<d.length;i+=16){
+            const v=(Math.random()*18)|0;
+            d[i]=d[i+1]=d[i+2]=v;d[i+3]=7;
+        }
+        ctx.putImageData(g,0,0);
+        requestAnimationFrame(frame);
+    }
+
+    function resize(){ W=canvas.width=window.innerWidth; H=canvas.height=window.innerHeight; }
+    window.addEventListener('resize', resize);
+    resize();
+    requestAnimationFrame(frame);
+})();
 </script>
 </body>
 </html>
